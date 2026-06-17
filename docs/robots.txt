@@ -1,4 +1,4 @@
-# https://evanpizzolato.github.io/ghostwriter/
+# https://getghostwriter.app/
 
 User-agent: *
 Allow: /
@@ -55,4 +55,4 @@ Allow: /
 User-agent: Diffbot
 Allow: /
 
-Sitemap: https://evanpizzolato.github.io/ghostwriter/sitemap.xml
+Sitemap: https://getghostwriter.app/sitemap.xml
