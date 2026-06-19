@@ -336,9 +336,10 @@ body {
   }
 
   .page {
-    height: auto;
-    min-height: 100vh;
-    padding-bottom: 4px;
+    /* Pin to the dynamic viewport so mobile browser chrome doesn't
+       leave the page taller than the visible area. */
+    height: 100dvh;
+    padding-bottom: 16px;
   }
 
   .headline {
@@ -350,8 +351,17 @@ body {
     display: none;
   }
 
+  /* Drop the desktop margin-top:auto so the slack doesn't collapse
+     into one gap above the description. */
+  .description {
+    margin-top: 20px;
+  }
+
   .videos {
-    flex: 0 0 auto;
+    /* Grow to fill the remaining height so the videos sit flush with
+       the bottom edge — no dead white space. */
+    flex: 1 1 0;
+    min-height: 140px;
     width: calc(100% + 20px);
     overflow-x: auto;
     overflow-y: hidden;
@@ -366,8 +376,7 @@ body {
 
   .video-tile {
     flex: 0 0 calc(50% - 24px);
-    aspect-ratio: 264 / 233;
-    height: auto;
+    height: 100%;
     scroll-snap-align: start;
   }
 }
