@@ -261,6 +261,10 @@ body {
   -webkit-user-select: all;
 }
 
+.brew-line + .brew-line .brew-cmd {
+  display: inline-block;
+}
+
 /* ---------- Description ---------- */
 .description {
   margin-top: auto;

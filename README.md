@@ -23,6 +23,12 @@ Or with [Homebrew](https://brew.sh):
 brew install --cask evanpizzolato/tap/ghostwriter
 ```
 
+If Homebrew refuses to load the cask from an untrusted tap, run this command first, then install again:
+
+```bash
+brew trust --cask evanpizzolato/tap/ghostwriter
+```
+
 More at the [website](https://evanpizzolato.github.io/ghostwriter/).
 
 ## Editor Experience
