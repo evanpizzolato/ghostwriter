@@ -1,4 +1,6 @@
 :root {
+    color-scheme: light;
+
     /* Light mode color palette. All values authored in OKLCH — see docs/design-system.md §2. */
 
     /* Surface tokens (semantic) */
@@ -22,6 +24,7 @@
 
     /* Text */
     --text-primary: oklch(0.246 0.012 248);
+    --text-row: oklch(0.4 0.012 248);
     --text-secondary: oklch(0.555 0.013 248);
     --text-muted: oklch(0.762 0.011 248);
 
@@ -35,6 +38,12 @@
     margin: 0;
     padding: 0;
     box-sizing: border-box;
+  }
+
+  button,
+  input,
+  select {
+    font-family: inherit;
   }
 
   body {
@@ -82,6 +91,10 @@
      decorative gradient and row fills for translucent equivalents. */
   body.translucent .sidebar::after {
     display: none;
+  }
+
+  body.translucent .note-item {
+    color: var(--text-primary);
   }
 
   body.translucent .note-item:not(.note-item--active):hover {
@@ -210,7 +223,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     -webkit-app-region: drag;
-    line-height: 1;
+    line-height: 1.3;
     max-width: 200px;
   }
 
@@ -254,9 +267,35 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 16px;
     overflow: hidden;
     z-index: 1;
+  }
+
+  .note-search {
+    padding: 8px 10px 8px 12px;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+    color: var(--text-secondary);
+  }
+
+  .note-search input {
+    display: block;
+    width: 100%;
+    height: 28px;
+    padding: 0 6px 0 28px;
+    border: none;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.05) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='%2370757a'%3E%3Cpath d='M29,27.5859l-7.5521-7.5521a11.0177,11.0177,0,1,0-1.4141,1.4141L27.5859,29ZM4,13a9,9,0,1,1,9,9A9.01,9.01,0,0,1,4,13Z'/%3E%3C/svg%3E") 8px center / 14px 14px no-repeat;
+    color: var(--text-primary);
+    font-size: 13px;
+  }
+
+  .note-search input::placeholder {
+    color: var(--text-secondary);
+  }
+
+  .note-search input:focus-visible {
+    outline: 1px solid rgba(0, 0, 0, 0.08);
+    outline-offset: -1px;
   }
 
   /* Scrollable column containing note buttons. */
@@ -264,19 +303,29 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    contain: layout paint;
     display: flex;
     flex-direction: column;
-    /* Matches .sidebar's right edge; placed here (not on the first item) so it composites against the sidebar's white background instead of an active row's var(--gray-100), which would render darker. */
-    border-top: 1px solid rgba(0, 0, 0, 0.05);
+  }
+
+  .note-day {
+    flex: none;
+    padding: 12px 12px 4px 27px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.3;
   }
 
   /* Shared base styles for each note row. */
   .note-item {
     display: flex;
     align-items: center;
-    padding: 8px 8px 8px 24px;
+    height: 30px;
+    flex: none;
+    padding: 0 8px 0 24px;
     gap: 2px;
-    color: var(--text-primary);
+    color: var(--text-row);
     transition: background-color 0.2s ease, color 0.2s ease;
     /* Transparent left border reserves the same 3px so active/inactive text stays aligned. */
     border-left: 3px solid transparent;
@@ -301,14 +350,14 @@
     border: none;
     padding: 0;
     font-size: 13px;
-    line-height: 1;
+    line-height: 1.3;
     color: inherit;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     transition: color 0.2s ease;
     justify-content: flex-start;
-    font-weight: 400;
+    font-weight: 500;
   }
 
   /* .note-item__select:hover {
@@ -379,7 +428,6 @@
     flex-direction: column;
     overflow: hidden;
     background-color: rgba(255, 255, 255, 0.95);
-    transition: background-color 0.2s ease;
     min-height: 0;
   }
 
@@ -391,6 +439,9 @@
     pointer-events: none;
     border-right-color: transparent;
     box-shadow: none;
+    /* Hidden after the slide so Tab cannot reach the closed sidebar. */
+    visibility: hidden;
+    transition: width 0.24s ease, min-width 0.24s ease, opacity 0.24s ease, visibility 0s 0.24s;
   }
 
   body.sidebar-collapsed .sidebar::after {
@@ -415,6 +466,12 @@
     color: var(--success);
     min-width: 60px;
     text-align: right;
+    white-space: nowrap;
+  }
+
+  #save-status.save-status--edited {
+    color: var(--text-secondary);
+    font-weight: 400;
   }
 
   /* Hosts the privacy badge and toggle switch inline. */
@@ -534,6 +591,78 @@
     min-height: 0;
   }
 
+  /* Messages stack at the bottom of the note. */
+  .notice-area {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+
+  .notice-bar {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-height: 34px;
+    padding: 4px 9px 4px 14px;
+    border-radius: 9px;
+    background-color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 4px 14px rgba(0, 0, 0, 0.12);
+    font-size: 13px;
+    line-height: 1.3;
+    pointer-events: auto;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .notice-bar.notice-bar--active {
+    display: flex;
+    animation: notice-in 0.15s ease;
+  }
+
+  @keyframes notice-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+
+  .notice-bar button {
+    flex: none;
+    height: 20px;
+    padding: 0 5px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--blue-primary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .notice-bar button[hidden] {
+    display: none;
+  }
+
+  #update-dismiss {
+    color: var(--text-secondary);
+    font-weight: 400;
+  }
+
+  .notice-bar button:hover {
+    background-color: var(--gray-150);
+  }
+
+  .notice-bar button:focus-visible {
+    outline: 2px solid var(--blue-primary);
+  }
+
   /* Text editing toolbar */
   .toolbar-wrapper {
     position: fixed;
@@ -590,12 +719,12 @@
     color: var(--gray-900);
     font-size: 13px;
     line-height: 1.4;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     outline: none;
     appearance: none;
     -webkit-appearance: none;
     -moz-appearance: none;
-    min-width: 48px;
+    min-width: 92px;
+    text-align: left;
   }
 
   .font-size-select-wrapper::after {
@@ -668,7 +797,89 @@
     pointer-events: none;
   }
 
-  /* Removed custom tooltip styling; fall back to native browser tooltips */
+  .context-menu {
+    position: fixed;
+    z-index: 200;
+    min-width: 160px;
+    max-width: 280px;
+    padding: 4px;
+    border-radius: 9px;
+    background: white;
+    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 4px 16px rgba(0, 0, 0, 0.12);
+    outline: none;
+    -webkit-app-region: no-drag;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .context-menu__item {
+    display: block;
+    width: 100%;
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    outline: none;
+  }
+
+  .context-menu__item:focus {
+    background-color: var(--gray-150);
+  }
+
+  .context-menu__item:disabled {
+    color: var(--text-muted);
+  }
+
+  .context-menu--checks {
+    min-width: 128px;
+  }
+
+  .context-menu--checks .context-menu__item {
+    padding-left: 24px;
+    position: relative;
+  }
+
+  .context-menu--checks [aria-checked="true"]::before {
+    content: '✓';
+    position: absolute;
+    left: 8px;
+  }
+
+  .context-menu__separator {
+    height: 1px;
+    margin: 4px 6px;
+    background-color: var(--gray-150);
+  }
+
+  .tooltip {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 400;
+    max-width: 260px;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: white;
+    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.15), 0 2px 6px rgba(0, 0, 0, 0.12);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.3;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.1s ease;
+  }
+
+  .tooltip--visible {
+    opacity: 1;
+  }
+
 /* 
   .toolbar-toggle {
     display: flex;
@@ -692,7 +903,7 @@
     width: 100%;
     position: relative;
     background-color: var(--bg-primary);
-    transition: background-color 0.2s ease;
+    contain: layout paint;
     display: flex;
     flex: 1;
     min-height: 0;
@@ -712,7 +923,6 @@
     box-sizing: border-box;
     outline: none;
     transition: font-weight 0.2s ease, text-shadow 0.2s ease;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     overflow-y: auto;
     white-space: normal;
     word-wrap: break-word;

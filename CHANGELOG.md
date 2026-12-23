@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.44.0 — 2026-12-23
+
+### New
+- Undo: show an undo bar for 8 seconds after a note is deleted.
+- Search: add a search field to the sidebar. It searches titles and note text. Press Cmd+F to open it.
+- Sidebar: group notes by day (Today, Yesterday, Previous 7 days, Previous 30 days, Older).
+- Bottom bar: show when the open note was last edited.
+- Privacy: draw the right-click menus, the heading menu and the tooltips inside the window. Privacy mode then hides them from screen shares. The Look Up item is removed because macOS draws it in a separate window.
+- Updates: show update messages inside the window, not in macOS dialogs. A manual check now shows when a download starts.
+- Logo: add eyes to the ghost in the app icon.
+- Menu bar: use a new ghost icon with eyes and folds.
+- Opacity: use the same transparency for the sidebar and the note.
+- Sidebar: use a medium weight and dark grey for the notes that are not selected.
+- Privacy: turn on Privacy mode each time the app starts.
+- Font: use the system font for all text in the app.
+
+### Performance
+- Typing: update only the text and rows that change. Do not rebuild the sidebar or copy the full note on each key.
+- Note switching: clean the note content before it goes into the editor.
+- Saving: write notes in the background. The app does not stop during a save.
+- Launch: load the update module 5 seconds after launch, and read the notes file one time.
+- Opacity slider: remove the delay between the slider and the window.
+
+### Reliability
+- Save the last text when the app quits or the window closes.
+- Write `notes.json` to a temporary file first, so an interrupted save cannot damage it.
+- Keep a backup of the notes from the last good launch. Load the backup if `notes.json` is damaged.
+- Reload the page if it crashes. Do not open a dropped file in place of the notes.
+
+### Fixes
+- Import: add the file as a new note. Do not replace the open note. Keep the line breaks of text files.
+- Guide note: do not add it again after it is deleted. Do not remove changes to it.
+- Heading 1: always start a body line after Return.
+- Save status: do not stay on "Saving..." after a note switch.
+- Opacity slider: update the blue fill when the opacity changes from a menu or shortcut.
+
+### Dependencies
+- Update Electron from 37.4.0 to 43.10.1. This includes the fix for slow window drawing on macOS 26. macOS 12 is still supported.
+- Update electron-updater and electron-builder.
+- Remove unused images and languages from the app package.
+
 ## v0.42.2 — 2026-05-25
 
 Editor paste + heading-formatting fixes.

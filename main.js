@@ -2,10 +2,10 @@
 const { app, BrowserWindow, ipcMain, Menu, globalShortcut, Tray, nativeImage, dialog, screen } = require('electron')
 const path = require('path')
 const fs = require('fs')
-const { autoUpdater } = require('electron-updater')
+const { createNotesStore } = require('./notes-store')
 
 // =====  PRIVACY TOGGLE  =====
-// Tracks whether screenshots should be blocked; value is hydrated from disk before the window spins up.
+// Privacy mode is on at every launch, even if it was off at the last quit.
 let privacyOn = true
 
 // Apply or remove the macOS window-level content protection safeguard used to hide notes from captures.
@@ -34,88 +34,9 @@ function setClickThrough(on) {
 }
 
 
-// Compute the file path where we cache all persisted application state.
 const userDataPath = app.getPath('userData')
-const notesPath = path.join(userDataPath, 'notes.json')
-
-// Factory that produces the empty/default notes state written to disk when nothing has been saved yet.
-const defaultNotesState = () => ({
-  notes: [],
-  activeNoteId: null,
-  privacy: true,
-  sidebarCollapsed: true,
-  savedAt: new Date().toISOString()
-})
-
-let notesState = defaultNotesState()
-
-// Load previously saved notes and UI state from disk when the app boots so the renderer can start hydrated.
-function loadNotesState() {
-  try {
-    if (fs.existsSync(notesPath)) {
-      const data = JSON.parse(fs.readFileSync(notesPath, 'utf8'))
-      if (data && Array.isArray(data.notes)) {
-        notesState = {
-          notes: data.notes,
-          activeNoteId: data.activeNoteId ?? null,
-          privacy: data.privacy ?? true,
-          sidebarCollapsed: data.sidebarCollapsed ?? true,
-          savedAt: data.savedAt ?? new Date().toISOString()
-        }
-      } else {
-        notesState = defaultNotesState()
-      }
-    } else {
-      notesState = defaultNotesState()
-    }
-  } catch (error) {
-    console.error('loadNotesState error', error)
-    notesState = defaultNotesState()
-  }
-
-  privacyOn = notesState.privacy ?? true
-  return notesState
-}
-
-// Merge updates into the current notes state and write them to disk.
-function persistNotesState(updates = {}) {
-  // Capture the existing state so we can layer in only the provided updates.
-  const nextState = {
-    ...notesState,
-    savedAt: new Date().toISOString()
-  }
-
-  // Merge notes, active note pointer, privacy flag, and sidebar toggle individually.
-  if (updates.notes !== undefined && Array.isArray(updates.notes)) {
-    nextState.notes = updates.notes
-  }
-
-  if (updates.activeNoteId !== undefined) {
-    nextState.activeNoteId = updates.activeNoteId
-  }
-
-  if (updates.privacy !== undefined) {
-    nextState.privacy = updates.privacy
-  }
-
-  if (updates.sidebarCollapsed !== undefined) {
-    nextState.sidebarCollapsed = updates.sidebarCollapsed
-  }
-
-  notesState = nextState
-
-  privacyOn = notesState.privacy ?? true
-
-  try {
-    // Persist the merged snapshot immediately; the renderer manages debouncing before calling this.
-    fs.writeFileSync(notesPath, JSON.stringify(notesState, null, 2))
-    console.log('Notes state saved →', { privacy: notesState.privacy, sidebarCollapsed: notesState.sidebarCollapsed })
-  } catch (error) {
-    console.error('persistNotesState error', error)
-  }
-}
-
-loadNotesState()
+const notesStore = createNotesStore(userDataPath)
+notesStore.load()
 
 
 // =====  WINDOW STATE  =====
@@ -167,77 +88,72 @@ function positionIsVisible(state) {
 // a packaged build — in dev there is no signed app to update.
 
 // Tracks whether the in-flight check was started by the user clicking the tray
-// item (so we surface "you're up to date" / error dialogs) vs. the silent
+// item (so we surface "you're up to date" / error messages) vs. the silent
 // check on launch.
 let manualUpdateCheckInFlight = false
+const UPDATE_CHECK_DELAY_MS = 5000
+let autoUpdater = null
+let updateReadyVersion = null
+
+// Load electron-updater on first use because it adds to the launch time.
+function getAutoUpdater() {
+  if (!autoUpdater) {
+    autoUpdater = require('electron-updater').autoUpdater
+    setupAutoUpdater()
+  }
+  return autoUpdater
+}
 
 function setupAutoUpdater() {
   autoUpdater.autoDownload = true
   autoUpdater.autoInstallOnAppQuit = true
 
   autoUpdater.on('update-available', (info) => {
-    console.log('Update available:', info.version)
+    if (manualUpdateCheckInFlight) sendUpdateNotice('downloading', info.version)
   })
 
   autoUpdater.on('update-not-available', () => {
-    if (manualUpdateCheckInFlight) {
-      manualUpdateCheckInFlight = false
-      dialog.showMessageBox({
-        type: 'info',
-        message: 'You’re up to date',
-        detail: `Ghostwriter ${app.getVersion()} is the latest version.`,
-        buttons: ['OK']
-      })
-    }
+    if (!manualUpdateCheckInFlight) return
+    manualUpdateCheckInFlight = false
+    sendUpdateNotice('latest', app.getVersion())
   })
 
   autoUpdater.on('error', (err) => {
     console.error('Auto-updater error:', err)
-    if (manualUpdateCheckInFlight) {
-      manualUpdateCheckInFlight = false
-      dialog.showMessageBox({
-        type: 'error',
-        message: 'Update check failed',
-        detail: err == null ? 'Unknown error' : (err.stack || err.message || String(err)),
-        buttons: ['OK']
-      })
-    }
+    if (!manualUpdateCheckInFlight) return
+    manualUpdateCheckInFlight = false
+    sendUpdateNotice('error')
   })
 
   autoUpdater.on('update-downloaded', (info) => {
     manualUpdateCheckInFlight = false
-    dialog.showMessageBox({
-      type: 'info',
-      message: `Ghostwriter ${info.version} is ready to install`,
-      detail: 'Restart now to apply the update, or it will install the next time you quit.',
-      buttons: ['Restart Now', 'Later'],
-      defaultId: 0,
-      cancelId: 1
-    }).then((result) => {
-      if (result.response === 0) {
-        autoUpdater.quitAndInstall()
-      }
-    })
+    updateReadyVersion = info.version
+    sendUpdateNotice('ready', info.version)
   })
 }
 
+// The page shows update messages because native dialogs show up in screen shares.
+function sendUpdateNotice(status, version = '') {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send('update-notice', { status, version })
+}
+
 function checkForUpdates({ manual = false } = {}) {
+  // Show the window for a manual check so the answer can be seen.
+  if (manual && mainWindow) mainWindow.show()
   if (!app.isPackaged) {
-    if (manual) {
-      dialog.showMessageBox({
-        type: 'info',
-        message: 'Updates are disabled in development',
-        detail: 'Auto-update only runs in a packaged, signed build.',
-        buttons: ['OK']
-      })
-    }
+    if (manual) sendUpdateNotice('development')
     return
   }
   manualUpdateCheckInFlight = manual
-  autoUpdater.checkForUpdates().catch((err) => {
+  getAutoUpdater().checkForUpdates().catch((err) => {
     console.error('checkForUpdates rejected:', err)
   })
 }
+
+ipcMain.on('install-update', () => {
+  if (updateReadyVersion) getAutoUpdater().quitAndInstall()
+})
 
 
 // Create system tray icon and contextual menu for quick toggles outside the main window.
@@ -449,14 +365,9 @@ function registerGlobalShortcuts() {
     setClickThrough(!clickThroughOn)
   })
   
-  console.log('  Cmd+Shift+T (click-through):', clickThroughRegistered)
-  
-  // Log registration status
-  console.log('Global shortcuts registered:')
-  console.log('  Cmd+Shift+N (toggle):', toggleRegistered)
-  console.log('  Cmd+Shift+O (opacity):', opacityRegistered)
-  console.log('  Cmd+Shift+Plus (font+):', fontIncreaseRegistered)
-  console.log('  Cmd+Shift+- (font-):', fontDecreaseRegistered)
+  if (!fontIncreaseRegistered || !fontDecreaseRegistered || !clickThroughRegistered) {
+    console.log('Some font size or click-through shortcuts are in use by another app')
+  }
 }
 
 // Create the application menu (your existing createMenu function stays the same)
@@ -768,60 +679,35 @@ function createWindow() {
     revealWindow()
   })
 
-  // Reapply the saved privacy preference so window captures stay blocked if desired.
+  // Block window captures while privacy mode is on.
   setContentProtection(mainWindow, privacyOn);
-  console.log('Content protection enabled')
   
   // Load the HTML shell after the window exists.
   mainWindow.loadFile('index.html')
 
+  // Block navigation so a dropped file or link cannot replace the notes page.
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault())
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+  // Reload the page if its process crashes, at most once every 10 seconds.
+  let lastCrashAt = 0
+  mainWindow.webContents.on('render-process-gone', (event, details) => {
+    console.error('render-process-gone', details.reason)
+    if (details.reason === 'clean-exit' || Date.now() - lastCrashAt < 10000) return
+    lastCrashAt = Date.now()
+    mainWindow.webContents.reload()
+  })
+
+  // The page draws this menu because a native menu shows up in screen shares.
   mainWindow.webContents.on('context-menu', (event, params) => {
     if (!params.isEditable) return
-
-    const template = []
-
-    // Surface the native spellchecker: correction guesses + Add to Dictionary.
-    if (params.misspelledWord) {
-      params.dictionarySuggestions.slice(0, 5).forEach((suggestion) => {
-        template.push({
-          label: suggestion,
-          click: () => mainWindow.webContents.replaceMisspelling(suggestion)
-        })
-      })
-      if (!params.dictionarySuggestions.length) {
-        template.push({ label: 'No Guesses Found', enabled: false })
-      }
-      template.push(
-        {
-          label: 'Add to Dictionary',
-          click: () => mainWindow.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord)
-        },
-        { type: 'separator' }
-      )
-    } else if (params.selectionText.trim()) {
-      const snippet = params.selectionText.trim()
-      const label = snippet.length > 30 ? `${snippet.slice(0, 30)}…` : snippet
-      template.push(
-        {
-          label: `Look Up “${label}”`,
-          click: () => mainWindow.webContents.showDefinitionForSelection()
-        },
-        { type: 'separator' }
-      )
-    }
-
-    template.push(
-      { role: 'undo', enabled: params.editFlags.canUndo },
-      { role: 'redo', enabled: params.editFlags.canRedo },
-      { type: 'separator' },
-      { role: 'cut', enabled: params.editFlags.canCut },
-      { role: 'copy', enabled: params.editFlags.canCopy },
-      { role: 'paste', enabled: params.editFlags.canPaste },
-      { type: 'separator' },
-      { role: 'selectAll', enabled: params.editFlags.canSelectAll }
-    )
-
-    Menu.buildFromTemplate(template).popup({ window: mainWindow })
+    mainWindow.webContents.send('editor-context-menu', {
+      x: params.x,
+      y: params.y,
+      misspelledWord: params.misspelledWord,
+      suggestions: params.dictionarySuggestions.slice(0, 5),
+      editFlags: params.editFlags
+    })
   })
 
   // Watch for fullscreen entry so the renderer can adjust layout spacing on macOS.
@@ -839,105 +725,66 @@ function createWindow() {
   })
 }
 
-// Handle saving notes from the renderer
-// The renderer sends updated text or settings; we persist the merged payload.
+// The store checks each field and ignores anything it does not expect.
 ipcMain.on('save-notes', (event, payload) => {
-  try {
-    if (!payload || typeof payload !== 'object') {
-      return
-    }
+  if (payload && typeof payload === 'object') notesStore.update(payload)
+})
 
-    // Build a minimal update payload containing only the fields we allow to change.
-    const updates = {}
-
-    if (Array.isArray(payload.notes)) {
-      updates.notes = payload.notes
-    }
-
-    if (payload.activeNoteId === null || typeof payload.activeNoteId === 'string') {
-      updates.activeNoteId = payload.activeNoteId
-    }
-
-    if (typeof payload.privacy === 'boolean') {
-      updates.privacy = payload.privacy
-    }
-
-    if (payload.sidebarCollapsed !== undefined) {
-      updates.sidebarCollapsed = !!payload.sidebarCollapsed
-    }
-
-    // Persist the merged snapshot to disk.
-    persistNotesState(updates)
-  } catch (error) {
-    console.error('save-notes error', error)
-  }
+// Sent while the page unloads, so the reply must be synchronous.
+ipcMain.on('save-notes-sync', (event, payload) => {
+  if (payload && typeof payload === 'object') notesStore.update(payload)
+  notesStore.flushSync()
+  event.returnValue = true
 })
 
 ipcMain.on('save-sidebar-state', (event, collapsed) => {
-  // Sidebar toggles come in separately so we can update immediately.
-  try {
-    // Persist a boolean flag so the renderer restores the same collapsed state next launch.
-    persistNotesState({ sidebarCollapsed: !!collapsed })
-  } catch (error) {
-    console.error('save-sidebar-state error', error)
-  }
+  notesStore.update({ sidebarCollapsed: !!collapsed })
 })
 
-// Handle loading notes
-// When the renderer boots it calls this to restore saved notes and settings.
+// Everything the page needs at launch, in one round trip.
 ipcMain.handle('load-notes', () => {
-  try {
-    const state = loadNotesState()
-    return {
-      notes: state.notes,
-      activeNoteId: state.activeNoteId,
-      privacy: state.privacy,
-      sidebarCollapsed: state.sidebarCollapsed
-    }
-  } catch (error) {
-    console.error('load-notes handler error', error)
-    const fallback = defaultNotesState()
-    privacyOn = fallback.privacy
-    return {
-      notes: fallback.notes,
-      activeNoteId: fallback.activeNoteId,
-      privacy: fallback.privacy,
-      sidebarCollapsed: fallback.sidebarCollapsed
-    }
+  const { notes, activeNoteId, sidebarCollapsed } = notesStore.state
+  return {
+    notes,
+    activeNoteId,
+    privacy: privacyOn,
+    sidebarCollapsed,
+    firstRun: notesStore.firstRun,
+    updateReadyVersion,
+    fullscreen: mainWindow ? mainWindow.isFullScreen() : false
   }
 })
 
-ipcMain.handle('is-window-fullscreen', () => {
-  try {
-    // Guard against the window not being ready yet when the renderer queries the state.
-    return mainWindow ? mainWindow.isFullScreen() : false
-  } catch (error) {
-    console.error('is-window-fullscreen error', error)
-    return false
+// Actions from the right-click menu that the page cannot run itself.
+const EDIT_COMMANDS = new Set(['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll'])
+
+ipcMain.on('edit-command', (event, command) => {
+  if (mainWindow && EDIT_COMMANDS.has(command)) mainWindow.webContents[command]()
+})
+
+ipcMain.on('replace-misspelling', (event, word) => {
+  if (mainWindow && typeof word === 'string') mainWindow.webContents.replaceMisspelling(word)
+})
+
+ipcMain.on('add-to-dictionary', (event, word) => {
+  if (mainWindow && typeof word === 'string' && word.trim()) {
+    mainWindow.webContents.session.addWordToSpellCheckerDictionary(word)
   }
 })
 
-// Right-click on a sidebar note row: native menu with destructive actions.
-ipcMain.on('show-note-context-menu', (event, noteId) => {
-  if (!mainWindow || typeof noteId !== 'string') return
-  const menu = Menu.buildFromTemplate([
-    {
-      label: 'Delete Note',
-      click: () => mainWindow.webContents.send('delete-note-request', noteId)
-    }
-  ])
-  menu.popup({ window: mainWindow })
-})
+// Electron 43 opens every dialog in Downloads unless a folder is given.
+let lastDialogDir = null
 
 // Native save sheet for exports (replaces the old anchor-click blob download).
 ipcMain.handle('save-file', async (event, { defaultPath, filters, content } = {}) => {
   try {
     const result = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: typeof defaultPath === 'string' ? defaultPath : undefined,
+      defaultPath: typeof defaultPath === 'string' ? path.join(lastDialogDir ?? app.getPath('downloads'), path.basename(defaultPath)) : undefined,
       filters: Array.isArray(filters) ? filters : undefined
     })
     if (result.canceled || !result.filePath) return false
-    fs.writeFileSync(result.filePath, String(content ?? ''), 'utf8')
+    lastDialogDir = path.dirname(result.filePath)
+    await fs.promises.writeFile(result.filePath, String(content ?? ''), 'utf8')
     return true
   } catch (error) {
     console.error('save-file error', error)
@@ -950,11 +797,13 @@ ipcMain.handle('open-file', async (event, { filters } = {}) => {
   try {
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile'],
+      defaultPath: lastDialogDir ?? undefined,
       filters: Array.isArray(filters) ? filters : undefined
     })
     if (result.canceled || !result.filePaths.length) return null
     const filePath = result.filePaths[0]
-    return { name: path.basename(filePath), content: fs.readFileSync(filePath, 'utf8') }
+    lastDialogDir = path.dirname(filePath)
+    return { name: path.basename(filePath), content: await fs.promises.readFile(filePath, 'utf8') }
   } catch (error) {
     console.error('open-file error', error)
     return null
@@ -970,8 +819,8 @@ ipcMain.handle('toggle-privacy', () => {
       mainWindow.setContentProtection(privacyOn);
     }
 
-  // Save the new privacy preference so it is remembered next launch.
-  persistNotesState({ privacy: privacyOn })
+  // Save the state for older versions that read it at launch.
+  notesStore.update({ privacy: privacyOn })
 
   return privacyOn;
 });
@@ -984,8 +833,7 @@ app.whenReady().then(() => {
   createWindow()
   createTray()  // Add tray icon
   registerGlobalShortcuts()  // Register global hotkeys
-  setupAutoUpdater()
-  checkForUpdates()  // Silent background check on launch.
+  setTimeout(checkForUpdates, UPDATE_CHECK_DELAY_MS)  // Silent check after launch work is done.
 })
 
 // Clean up global shortcuts when app quits
@@ -993,6 +841,7 @@ app.whenReady().then(() => {
 app.on('will-quit', () => {
   // Release any system-wide accelerators we claimed.
   globalShortcut.unregisterAll()
+  notesStore.flushSync()
 })
 
 app.on('window-all-closed', () => {

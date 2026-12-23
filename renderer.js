@@ -27,6 +27,11 @@ const FONT_STYLE_LOOKUP = FONT_STYLES.reduce((map, style) => {
   return map
 }, {})
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI'])
+const LINE_BREAK_TAGS = new Set(['DIV', 'P', 'LI', 'BR'])
+const UPDATE_NOTICE_MS = 8000         // Time an update message stays, except when an update is ready.
+const UNDO_BAR_MS = 8000              // Time the undo bar stays after a delete.
+const TOOLTIP_DELAY_MS = 600
+const TITLE_SCAN_LENGTH = 4000        // Characters of HTML read first when looking for a title.
 const DEFAULT_GUIDE_CONTENT = `
 <div data-font-style="heading1" style="margin-bottom: 16px; font-size:24px;line-height:1.2;font-weight:600;">Ghostwriter quickstart</div>
 <div data-font-style="body" style="margin-bottom: 16px; font-size:15px;line-height:1.5;font-weight:400;">Ghostwriter is a lightweight, always-on-top notes window for Mac. Notes save automatically and stay out of screenshots when Privacy is on.</div>
@@ -59,6 +64,7 @@ const DEFAULT_GUIDE_CONTENT = `
 <div data-font-style="heading2" style="margin-bottom: 16px; font-size:20px;line-height:1.2;font-weight:500;">Shortcuts</div>
 <ul style="margin-bottom: 16px;">
   <li data-font-style="body" style="font-size:15px;line-height:1.5;font-weight:400;">Toggle sidebar: Option+Cmd+S</li>
+  <li data-font-style="body" style="font-size:15px;line-height:1.5;font-weight:400;">Search notes: Cmd+F</li>
   <li data-font-style="body" style="font-size:15px;line-height:1.5;font-weight:400;">Undo / Redo: Cmd+Z / Shift+Cmd+Z</li>
   <li data-font-style="body" style="font-size:15px;line-height:1.5;font-weight:400;">Formatting: Cmd+B, Cmd+I, Cmd+U, Shift+Cmd+7, Shift+Cmd+9</li>
 </ul>
@@ -79,7 +85,18 @@ const generateNoteId = () => {
 }
 
 // Mutable state that mirrors the UI.
-let saveTimeout
+let saveTimeout = null
+let saveStatusTimeout = null
+let editorDirty = false    // True when the editor has text that is not in the note object yet.
+let savePending = false    // True when a change has not been sent to the main process yet.
+let toolbarUpdateFrame = null
+let searchInput = null
+let stylePicker = null
+let menuReturnFocus = null
+let searchTerms = []       // Lowercase words typed in the sidebar search field.
+let deletedNotes = []      // Notes the undo bar can bring back.
+let undoTimeout = null
+let updateNoticeTimeout = null
 let currentFontStyle = 'heading1'  // Default text style for the editor content area.
 let currentOpacity = 1.0  // Opacity value passed down from menu/tray.
 let sidebarCollapsed = true
@@ -90,6 +107,7 @@ let activeNoteId = null    // Identifier for the note shown in the editor.
 
 // Cached DOM references filled inside DOMContentLoaded.
 let editor
+let titleDisplay
 let noteList
 let newNoteButton
 let toolbarWrapper
@@ -104,6 +122,9 @@ let toolbarShowTimeout = null
 // Replace the in-memory notes with an imported JSON backup payload.
 function applyImportedBackup(data) {
   if (Array.isArray(data.notes)) {
+    clearSearch()
+    hideUndoBar()
+    editorDirty = false
     const imported = prepareNotes(data.notes)
     notes = imported.notes
     sortNotesByUpdated()
@@ -116,23 +137,11 @@ function applyImportedBackup(data) {
 
     if (!notes.length) {
       const now = new Date().toISOString()
-      notes.push({
-        id: generateNoteId(),
-        content: '',
-        createdAt: now,
-        updatedAt: now,
-        title: FALLBACK_NOTE_TITLE
-      })
+      notes.push(buildBlankNote(now))
       activeNoteId = notes[0].id
     }
 
-    if (editor) {
-      const activeNote = getActiveNote()
-      editor.innerHTML = activeNote ? activeNote.content : ''
-      normalizeEditorStructure(editor)
-      updateHeaderTitle(activeNote)
-    }
-
+    showActiveNote()
     renderNotesList()
     updateToolbarStates()
     persistStateImmediate()
@@ -141,78 +150,119 @@ function applyImportedBackup(data) {
   }
 }
 
-// Load imported text/HTML content into the active note (creating one if needed).
+// Add imported text or HTML as a new note so the open note is never replaced.
 function applyImportedText(content) {
-  if (!getActiveNote()) {
-    const now = new Date().toISOString()
-    notes = [{
-      id: generateNoteId(),
-      content: '',
-      createdAt: now,
-      updatedAt: now,
-      title: FALLBACK_NOTE_TITLE
-    }]
-    activeNoteId = notes[0].id
+  if (!editor) return
+  createNote({ focus: false, persist: false })
+
+  if (/<(div|p|ul|ol|h[1-6]|br)[\s>/]/i.test(content)) {
+    showContent(content)
+  } else {
+    editor.replaceChildren(sanitizePastedPlainText(content))
   }
 
-  if (editor) {
-    editor.innerHTML = content
-    normalizeEditorStructure(editor)
-    updateActiveNoteContent(editor.innerHTML)
-    focusEditorAtEnd()
+  handleEditorInput()
+  focusEditorAtEnd()
+}
+
+function buildBlankNote(timestamp = new Date().toISOString()) {
+  return {
+    id: generateNoteId(),
+    content: '',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    title: FALLBACK_NOTE_TITLE,
+    hasText: false
   }
 }
 
-// Pull the first non-empty line out of the HTML content to use as a sidebar title.
-function deriveTitleFromContent(content = '') {
-  if (!content) return FALLBACK_NOTE_TITLE
+// Read the first non-empty line and stop there, so long notes cost no more than short ones.
+function findFirstLine(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)
+  let line = ''
 
-  const temp = document.createElement('div')
-  temp.innerHTML = content
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (LINE_BREAK_TAGS.has(node.tagName)) {
+        if (line.trim()) return { line: line.trim(), complete: true }
+        line = ''
+      }
+      continue
+    }
 
-  // Ensure block breaks become newlines for title extraction.
-  temp.querySelectorAll('div,p,li,br').forEach(node => {
-    node.insertAdjacentText('beforebegin', '\n')
-  })
-
-  const rawText = (temp.textContent || '').replace(/\r/g, '')
-  const firstLine = rawText
-    .split('\n')
-    .map(line => line.trim())
-    .find(line => line.length > 0) || ''
-
-  if (!firstLine) {
-    return FALLBACK_NOTE_TITLE
+    const parts = node.data.replace(/\r/g, '').split('\n')
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) {
+        if (line.trim()) return { line: line.trim(), complete: true }
+        line = ''
+      }
+      line += parts[i]
+    }
   }
 
-  if (firstLine.length > NOTE_TITLE_MAX_LENGTH) {
-    return `${firstLine.slice(0, NOTE_TITLE_MAX_LENGTH).trimEnd()}…`
-  }
-
-  return firstLine
+  return { line: line.trim(), complete: false }
 }
 
-// Determine if a note contains any non-whitespace characters once HTML is stripped.
-function noteHasTypedContent(note = {}) {
-  const temp = document.createElement('div')
-  temp.innerHTML = note.content || ''
-  const text = (temp.textContent || '').replace(/\u00A0/g, ' ').trim()
-  return text.length > 0
+// Parse stored HTML in a template so nothing in it loads or runs.
+function parseContent(html) {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  return template.content
+}
+
+function firstLineOfContent(content = '') {
+  if (!content) return ''
+  if (content.length > TITLE_SCAN_LENGTH) {
+    const start = findFirstLine(parseContent(content.slice(0, TITLE_SCAN_LENGTH)))
+    if (start.complete) return start.line
+  }
+  return findFirstLine(parseContent(content)).line
+}
+
+function formatTitle(firstLine) {
+  if (!firstLine) return FALLBACK_NOTE_TITLE
+  return firstLine.length > NOTE_TITLE_MAX_LENGTH
+    ? `${firstLine.slice(0, NOTE_TITLE_MAX_LENGTH).trimEnd()}…`
+    : firstLine
 }
 
 function updateNewNoteButtonState() {
-  if (!newNoteButton || !editor) return
-  const text = (editor.textContent || '').replace(/\u00A0/g, ' ').trim()
-  newNoteButton.disabled = text.length === 0
+  if (!newNoteButton) return
+  newNoteButton.disabled = !getActiveNote()?.hasText
 }
 
 // Reflect the active note's title in the header.
 function updateHeaderTitle(note = getActiveNote()) {
-  const display = document.getElementById('note-title-display')
-  if (!display) return
+  const title = note?.title || FALLBACK_NOTE_TITLE
+  if (titleDisplay && titleDisplay.textContent !== title) titleDisplay.textContent = title
+}
 
-  const title = note ? deriveTitleFromContent(note.content) : FALLBACK_NOTE_TITLE
-  display.textContent = title
+// Put HTML in the editor after cleaning it off-screen, which avoids extra style work.
+function showContent(content) {
+  const fragment = parseContent(content || '')
+  normalizeEditorStructure(fragment)
+  editor.replaceChildren(fragment)
+}
+
+function showActiveNote() {
+  if (!editor) return
+  const note = getActiveNote()
+  showContent(note?.content)
+  editorDirty = false
+  updateHeaderTitle(note)
+  updateNewNoteButtonState()
+  showEditedTime()
+}
+
+// Copy the editor text into the active note, which is only needed before a save or a switch.
+function commitEditor() {
+  if (!editorDirty) return
+  editorDirty = false
+  const note = getActiveNote()
+  if (!note || !editor) return
+  note.content = editor.innerHTML
+  note.searchText = null
 }
 
 // Ensure every note object has the fields our UI expects.
@@ -222,13 +272,15 @@ function normalizeNote(rawNote = {}) {
   const createdAt = rawNote.createdAt ?? now
   const updatedAt = rawNote.updatedAt ?? createdAt
   const id = typeof rawNote.id === 'string' ? rawNote.id : generateNoteId()
+  const firstLine = firstLineOfContent(content)
 
   return {
     id,
     content,
     createdAt,
     updatedAt,
-    title: deriveTitleFromContent(content)
+    title: formatTitle(firstLine),
+    hasText: firstLine.length > 0
   }
 }
 
@@ -264,13 +316,12 @@ function sortNotesByUpdated() {
 }
 
 function buildGuideNote(timestamp) {
-  return {
+  return normalizeNote({
     id: GUIDE_NOTE_ID,
     content: DEFAULT_GUIDE_CONTENT,
     createdAt: timestamp,
-    updatedAt: timestamp,
-    title: deriveTitleFromContent(DEFAULT_GUIDE_CONTENT)
-  }
+    updatedAt: timestamp
+  })
 }
 
 // Return the note currently shown in the editor, or null if nothing is available.
@@ -298,7 +349,8 @@ function focusEditorAtEnd() {
 
 // Gather the minimal state the main process needs to persist.
 function buildStatePayload() {
-  const persistedNotes = notes.filter(noteHasTypedContent)
+  commitEditor()
+  const persistedNotes = notes.filter(note => note.hasText)
   const activeId = persistedNotes.some(note => note.id === activeNoteId) ? activeNoteId : null
 
   return {
@@ -311,109 +363,529 @@ function buildStatePayload() {
 
 // Push the latest notes and settings to the main process without delay.
 function persistStateImmediate() {
+  clearTimeout(saveTimeout)
+  saveTimeout = null
   if (!window.api || !window.api.saveNotes) return
 
   try {
     window.api.saveNotes(buildStatePayload())
+    if (savePending) showSaveStatus('Saved')
+    savePending = false
   } catch (error) {
     console.error('Failed to persist notes state', error)
   }
 }
 
-// Debounced save helper used while the user is typing.
-function scheduleStateSave() {
-  if (saveStatus) {
-    saveStatus.textContent = 'Saving...'
+function showSaveStatus(text) {
+  if (!saveStatus) return
+  clearTimeout(saveStatusTimeout)
+  saveStatus.classList.remove('save-status--edited')
+  if (saveStatus.textContent !== text) saveStatus.textContent = text
+  if (text === 'Saved') {
+    saveStatusTimeout = setTimeout(showEditedTime, 2000)
   }
-
-  clearTimeout(saveTimeout)
-  saveTimeout = setTimeout(() => {
-    persistStateImmediate()
-
-    if (saveStatus) {
-      saveStatus.textContent = 'Saved'
-      setTimeout(() => {
-        if (saveStatus && saveStatus.textContent === 'Saved') {
-          saveStatus.textContent = ''
-        }
-      }, 2000)
-    }
-  }, SAVE_DEBOUNCE_MS)
 }
 
-// Rebuild the sidebar list so it reflects the in-memory notes array.
+// Show when the open note was last edited, in the same place as the save status.
+function showEditedTime() {
+  if (!saveStatus) return
+  clearTimeout(saveStatusTimeout)
+  const note = getActiveNote()
+  saveStatus.textContent = note?.hasText ? formatEditedTime(note.updatedAt) : ''
+  saveStatus.classList.add('save-status--edited')
+}
+
+// Count calendar days, so 11 PM last night is yesterday and clock changes do not matter.
+function daysAgo(timestamp, now = new Date()) {
+  const date = new Date(timestamp)
+  const day = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  return Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - day) / 86400000)
+}
+
+function getDayGroup(timestamp, now) {
+  const days = daysAgo(timestamp, now)
+  if (days <= 0) return 'Today'
+  if (days === 1) return 'Yesterday'
+  if (days <= 7) return 'Previous 7 days'
+  if (days <= 30) return 'Previous 30 days'
+  return 'Older'
+}
+
+function formatEditedTime(timestamp, now = new Date()) {
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
+  const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const days = daysAgo(timestamp, now)
+  if (days <= 0) return `Edited today, ${time}`
+  if (days === 1) return `Edited yesterday, ${time}`
+  if (days < 7) return `Edited ${date.toLocaleDateString([], { weekday: 'long' })}, ${time}`
+  const sameYear = date.getFullYear() === now.getFullYear()
+  const day = date.toLocaleDateString([], { month: 'short', day: 'numeric', year: sameYear ? undefined : 'numeric' })
+  return `Edited ${day}${sameYear ? `, ${time}` : ''}`
+}
+
+// Refresh the day names at midnight and when the window gets focus after sleep.
+function attachDayChangeEvents() {
+  const refresh = () => {
+    renderNotesList()
+    if (saveStatus?.classList.contains('save-status--edited')) showEditedTime()
+  }
+  const waitForMidnight = () => {
+    const now = new Date()
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
+    setTimeout(() => {
+      refresh()
+      waitForMidnight()
+    }, midnight - now)
+  }
+  waitForMidnight()
+  window.addEventListener('focus', refresh)
+}
+
+// Debounced save helper used while the user is typing.
+function scheduleStateSave() {
+  savePending = true
+  showSaveStatus('Saving...')
+  clearTimeout(saveTimeout)
+  saveTimeout = setTimeout(persistStateImmediate, SAVE_DEBOUNCE_MS)
+}
+
+// Sidebar rows by note id, reused between renders.
+const noteRows = new Map()
+
+// Day headings by name, reused between renders.
+const dayHeadings = new Map()
+
+function getDayHeading(name) {
+  if (!dayHeadings.has(name)) {
+    const heading = document.createElement('div')
+    heading.className = 'note-day'
+    heading.textContent = name
+    dayHeadings.set(name, heading)
+  }
+  return dayHeadings.get(name)
+}
+
+function buildNoteRow(noteId) {
+  const item = document.createElement('div')
+  item.className = 'note-item'
+  item.setAttribute('role', 'listitem')
+  item.dataset.noteId = noteId
+
+  const selectButton = document.createElement('button')
+  selectButton.type = 'button'
+  selectButton.className = 'note-item__select'
+  selectButton.dataset.noteId = noteId
+
+  const deleteButton = document.createElement('button')
+  deleteButton.type = 'button'
+  deleteButton.className = 'note-item__delete'
+  deleteButton.innerHTML = TRASH_ICON_SVG
+
+  item.append(selectButton, deleteButton)
+  return { item, selectButton, deleteButton, title: null, active: null }
+}
+
+function updateNoteRow(row, note) {
+  const title = note.title || FALLBACK_NOTE_TITLE
+  if (row.title !== title) {
+    row.title = title
+    row.selectButton.textContent = title
+    row.selectButton.dataset.tooltip = title
+    row.selectButton.setAttribute('aria-label', title)
+    row.deleteButton.setAttribute('aria-label', `Delete note "${title}"`)
+  }
+
+  const active = note.id === activeNoteId
+  if (row.active !== active) {
+    row.active = active
+    row.item.classList.toggle('note-item--active', active)
+    if (active) {
+      row.selectButton.setAttribute('aria-current', 'true')
+    } else {
+      row.selectButton.removeAttribute('aria-current')
+    }
+  }
+}
+
+// Update the sidebar to match the notes array, changing only the rows that differ.
 function renderNotesList() {
   if (!noteList) return
 
-  noteList.innerHTML = ''
-
   if (!notes.length) {
+    noteRows.clear()
     const emptyState = document.createElement('div')
     emptyState.className = 'note-list-empty'
     emptyState.textContent = 'No notes yet'
-    noteList.appendChild(emptyState)
+    noteList.replaceChildren(emptyState)
     return
   }
 
-  const fragment = document.createDocumentFragment()
+  const visibleNotes = searchTerms.length ? notes.filter(noteMatchesSearch) : notes
+  const currentIds = new Set(visibleNotes.map(note => note.id))
+  noteRows.forEach((row, id) => {
+    if (currentIds.has(id)) return
+    row.item.remove()
+    noteRows.delete(id)
+  })
+  noteList.querySelector('.note-list-empty')?.remove()
 
-  notes.forEach((note) => {
-    const item = document.createElement('div')
-    item.className = 'note-item'
-    item.setAttribute('role', 'listitem')
-
-    if (note.id === activeNoteId) {
-      item.classList.add('note-item--active')
-    }
-
-    const displayTitle = note.title || FALLBACK_NOTE_TITLE
-    const accessibleTitle = displayTitle
-
-    const selectButton = document.createElement('button')
-    selectButton.type = 'button'
-    selectButton.className = 'note-item__select'
-    selectButton.textContent = displayTitle
-    selectButton.dataset.noteId = note.id
-    selectButton.title = displayTitle
-    selectButton.setAttribute('aria-label', displayTitle)
-
-    if (note.id === activeNoteId) {
-      selectButton.setAttribute('aria-current', 'true')
-    }
-
-    selectButton.addEventListener('click', (event) => {
-      event.stopPropagation()
-      selectNote(note.id)
-    })
-
-    const deleteButton = document.createElement('button')
-    deleteButton.type = 'button'
-    deleteButton.className = 'note-item__delete'
-    deleteButton.setAttribute('aria-label', `Delete note "${accessibleTitle}"`)
-    deleteButton.innerHTML = TRASH_ICON_SVG
-    deleteButton.addEventListener('click', (event) => {
-      event.stopPropagation()
-      deleteNote(note.id)
-    })
-
-    item.addEventListener('click', () => {
-      selectNote(note.id)
-    })
-
-    // Right-click opens a native context menu (built in the main process).
-    item.addEventListener('contextmenu', (event) => {
-      event.preventDefault()
-      if (window.api?.showNoteContextMenu) {
-        window.api.showNoteContextMenu(note.id)
-      }
-    })
-
-    item.appendChild(selectButton)
-    item.appendChild(deleteButton)
-    fragment.appendChild(item)
+  const now = new Date()
+  const groups = new Set(visibleNotes.map(note => getDayGroup(note.updatedAt, now)))
+  dayHeadings.forEach((heading, name) => {
+    if (!groups.has(name)) heading.remove()
   })
 
-  noteList.appendChild(fragment)
+  if (!visibleNotes.length) {
+    const noResults = document.createElement('div')
+    noResults.className = 'note-list-empty'
+    noResults.textContent = 'No results'
+    noteList.appendChild(noResults)
+    return
+  }
+
+  let position = noteList.firstChild
+  let lastGroup = null
+  const place = (element) => {
+    if (element === position) {
+      position = position.nextSibling
+    } else {
+      noteList.insertBefore(element, position)
+    }
+  }
+
+  visibleNotes.forEach((note) => {
+    const group = getDayGroup(note.updatedAt, now)
+    if (group !== lastGroup) {
+      lastGroup = group
+      place(getDayHeading(group))
+    }
+
+    let row = noteRows.get(note.id)
+    if (!row) {
+      row = buildNoteRow(note.id)
+      noteRows.set(note.id, row)
+    }
+    updateNoteRow(row, note)
+    place(row.item)
+  })
+}
+
+// Open a menu inside the window, with items as { label, onClick, disabled, checked } or { separator }.
+function openMenu(items, x, y) {
+  const menu = document.getElementById('context-menu')
+  closeMenu({ restoreFocus: false })
+  hideTooltip()
+
+  const hasChecks = items.some(item => item.checked !== undefined)
+  menu.classList.toggle('context-menu--checks', hasChecks)
+  menu.replaceChildren(...items.map((item) => {
+    if (item.separator) {
+      const separator = document.createElement('div')
+      separator.className = 'context-menu__separator'
+      separator.setAttribute('role', 'separator')
+      return separator
+    }
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'context-menu__item'
+    button.setAttribute('role', hasChecks ? 'menuitemradio' : 'menuitem')
+    if (hasChecks) button.setAttribute('aria-checked', String(!!item.checked))
+    button.tabIndex = -1
+    button.textContent = item.label
+    button.disabled = !!item.disabled
+    button.addEventListener('mousemove', () => button.focus())
+    button.addEventListener('click', () => {
+      closeMenu()
+      item.onClick()
+    })
+    return button
+  }))
+
+  menuReturnFocus = document.activeElement
+  menu.hidden = false
+
+  // Open up or left when there is no room below or to the right.
+  const width = menu.offsetWidth
+  const height = menu.offsetHeight
+  const left = x + width + 4 > window.innerWidth ? x - width : x
+  const top = y + height + 4 > window.innerHeight ? y - height : y
+  menu.style.left = `${Math.round(Math.max(4, left))}px`
+  menu.style.top = `${Math.round(Math.max(4, top))}px`
+  const checked = menu.querySelector('[aria-checked="true"]')
+  ;(checked || menu).focus()
+}
+
+function closeMenu({ restoreFocus = true } = {}) {
+  const menu = document.getElementById('context-menu')
+  if (menu.hidden) return
+  const target = menuReturnFocus
+  menuReturnFocus = null
+  if (restoreFocus && target?.isConnected) target.focus()
+  menu.hidden = true
+  menu.replaceChildren()
+}
+
+function attachMenuEvents() {
+  const menu = document.getElementById('context-menu')
+  const closeWithoutFocus = () => closeMenu({ restoreFocus: false })
+
+  // A click in the menu must not clear the text selection.
+  menu.addEventListener('mousedown', (event) => event.preventDefault())
+  menu.addEventListener('contextmenu', (event) => event.preventDefault())
+  menu.addEventListener('mouseleave', () => {
+    if (!menu.hidden) menu.focus()
+  })
+
+  menu.addEventListener('keydown', (event) => {
+    const items = [...menu.querySelectorAll('.context-menu__item:not(:disabled)')]
+    const index = items.indexOf(document.activeElement)
+    if (event.key === 'ArrowDown') {
+      items[(index + 1) % items.length]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      items[index <= 0 ? items.length - 1 : index - 1]?.focus()
+    } else if (event.key === 'Escape') {
+      closeMenu()
+    } else if (event.key !== 'Tab') {
+      return
+    }
+    event.preventDefault()
+  })
+
+  document.addEventListener('mousedown', (event) => {
+    if (!menu.contains(event.target)) closeWithoutFocus()
+  }, true)
+  document.addEventListener('scroll', closeWithoutFocus, true)
+  window.addEventListener('blur', closeWithoutFocus)
+  window.addEventListener('resize', closeWithoutFocus)
+
+  stylePicker.addEventListener('mousedown', (event) => event.preventDefault())
+  stylePicker.addEventListener('click', openStyleMenu)
+  window.api.onEditorContextMenu((event, params) => showEditMenu(params))
+}
+
+// The right-click menu for the note and the search field.
+function showEditMenu({ x, y, misspelledWord, suggestions, editFlags }) {
+  const command = (label, name, allowed) => ({
+    label,
+    disabled: !allowed,
+    onClick: () => window.api.runEditCommand(name)
+  })
+  const spelling = misspelledWord
+    ? [
+        ...suggestions.map(word => ({ label: word, onClick: () => window.api.replaceMisspelling(word) })),
+        ...(suggestions.length ? [] : [{ label: 'No Guesses Found', disabled: true }]),
+        { label: 'Add to Dictionary', onClick: () => window.api.addToDictionary(misspelledWord) },
+        { separator: true }
+      ]
+    : []
+
+  openMenu([
+    ...spelling,
+    command('Undo', 'undo', editFlags.canUndo),
+    command('Redo', 'redo', editFlags.canRedo),
+    { separator: true },
+    command('Cut', 'cut', editFlags.canCut),
+    command('Copy', 'copy', editFlags.canCopy),
+    command('Paste', 'paste', editFlags.canPaste),
+    { separator: true },
+    command('Select All', 'selectAll', editFlags.canSelectAll)
+  ], x, y)
+}
+
+let tooltipTimer = null
+let tooltipTarget = null
+let tooltipWarmUntil = 0
+
+function showTooltip(target) {
+  // A note title needs a tooltip only when the row cuts it off.
+  if (target.matches('.note-item__select') && target.scrollWidth <= target.clientWidth) return
+  const tooltip = document.getElementById('tooltip')
+  tooltip.textContent = target.dataset.tooltip
+
+  const rect = target.getBoundingClientRect()
+  const margin = 6
+  const below = rect.bottom + margin
+  const top = below + tooltip.offsetHeight > window.innerHeight - margin ? rect.top - tooltip.offsetHeight - margin : below
+  const left = rect.left + rect.width / 2 - tooltip.offsetWidth / 2
+  tooltip.style.top = `${Math.round(top)}px`
+  tooltip.style.left = `${Math.round(Math.max(margin, Math.min(left, window.innerWidth - tooltip.offsetWidth - margin)))}px`
+  tooltip.classList.add('tooltip--visible')
+}
+
+function hideTooltip() {
+  clearTimeout(tooltipTimer)
+  tooltipTarget = null
+  const tooltip = document.getElementById('tooltip')
+  if (!tooltip.classList.contains('tooltip--visible')) return
+  tooltip.classList.remove('tooltip--visible')
+  // The next button shows its tooltip at once if the pointer moves straight to it.
+  tooltipWarmUntil = Date.now() + 400
+}
+
+function attachTooltipEvents() {
+  document.addEventListener('mouseover', (event) => {
+    const target = event.target.closest('[data-tooltip]')
+    if (target === tooltipTarget) return
+    hideTooltip()
+    if (!target) return
+    tooltipTarget = target
+    tooltipTimer = setTimeout(() => showTooltip(target), Date.now() < tooltipWarmUntil ? 0 : TOOLTIP_DELAY_MS)
+  })
+  document.documentElement.addEventListener('mouseleave', hideTooltip)
+  for (const type of ['mousedown', 'keydown', 'scroll']) document.addEventListener(type, hideTooltip, true)
+  window.addEventListener('blur', hideTooltip)
+}
+
+// Build the searchable text once per note and keep it until the note changes.
+function getSearchText(note) {
+  if (note.searchText == null) {
+    const spaced = note.content.replace(/<(?:br|div|p|li|\/div|\/p|\/li)\b/gi, ' $&')
+    note.searchText = parseContent(spaced).textContent.replace(/\s+/g, ' ').toLowerCase()
+  }
+  return note.searchText
+}
+
+function noteMatchesSearch(note) {
+  const text = getSearchText(note)
+  return searchTerms.every(term => text.includes(term))
+}
+
+function applySearch() {
+  commitEditor()
+  searchTerms = searchInput.value.toLowerCase().split(/\s+/).filter(Boolean)
+  renderNotesList()
+  noteList.scrollTop = 0
+}
+
+function clearSearch() {
+  if (searchInput) searchInput.value = ''
+  searchTerms = []
+}
+
+function openSearch() {
+  if (sidebarCollapsed) applySidebarState(false, { persist: true })
+  searchInput?.focus()
+  searchInput?.select()
+}
+
+function attachSearchEvents() {
+  if (!searchInput) return
+  searchInput.addEventListener('input', applySearch)
+  searchInput.addEventListener('keydown', (event) => {
+    if (event.isComposing) return
+    if (event.key === 'Enter') {
+      const firstResult = noteList.querySelector('.note-item')
+      if (firstResult) selectNote(firstResult.dataset.noteId)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      clearSearch()
+      renderNotesList()
+      focusEditorAtEnd()
+    }
+  })
+}
+
+function showUndoBar() {
+  const bar = document.getElementById('undo-bar')
+  const count = deletedNotes.length
+  document.getElementById('undo-message').textContent = count === 1 ? 'Note deleted' : `${count} notes deleted`
+  bar.classList.add('notice-bar--active')
+  startUndoTimer()
+}
+
+function startUndoTimer() {
+  clearTimeout(undoTimeout)
+  undoTimeout = setTimeout(hideUndoBar, UNDO_BAR_MS)
+}
+
+function hideUndoBar() {
+  clearTimeout(undoTimeout)
+  deletedNotes = []
+  document.getElementById('undo-bar').classList.remove('notice-bar--active')
+}
+
+// Bring back every note named in the undo bar and open the last one deleted.
+function undoDelete() {
+  if (!deletedNotes.length) return
+  const restored = deletedNotes
+  hideUndoBar()
+  commitEditor()
+  clearSearch()
+
+  // Drop the blank note that was made when the last note was deleted.
+  notes = notes.filter(note => note.hasText || !note.madeByDelete)
+  notes.push(...restored)
+  sortNotesByUpdated()
+
+  activeNoteId = restored[restored.length - 1].id
+  showActiveNote()
+  renderNotesList()
+  updateToolbarStates()
+  focusEditorAtEnd()
+  persistStateImmediate()
+}
+
+const UPDATE_MESSAGES = {
+  ready: version => `Ghostwriter ${version} is ready to install`,
+  downloading: version => `Downloading Ghostwriter ${version}`,
+  latest: version => `Ghostwriter ${version} is the latest version`,
+  error: () => 'Update check failed. Check your connection and try again.',
+  development: () => 'Updates are off in development'
+}
+
+function showUpdateNotice({ status, version }) {
+  const message = UPDATE_MESSAGES[status]
+  if (!message) return
+  document.getElementById('update-message').textContent = message(version)
+  document.getElementById('update-restart').hidden = status !== 'ready'
+  document.getElementById('update-bar').classList.add('notice-bar--active')
+
+  clearTimeout(updateNoticeTimeout)
+  if (status !== 'ready') updateNoticeTimeout = setTimeout(hideUpdateNotice, UPDATE_NOTICE_MS)
+}
+
+function hideUpdateNotice() {
+  clearTimeout(updateNoticeTimeout)
+  document.getElementById('update-bar').classList.remove('notice-bar--active')
+}
+
+function attachUpdateEvents() {
+  document.getElementById('update-restart').addEventListener('click', () => window.api.installUpdate())
+  document.getElementById('update-dismiss').addEventListener('click', hideUpdateNotice)
+  window.api.onUpdateNotice((event, notice) => showUpdateNotice(notice))
+}
+
+function attachUndoEvents() {
+  const bar = document.getElementById('undo-bar')
+  document.getElementById('undo-button').addEventListener('click', undoDelete)
+  bar.addEventListener('mouseenter', () => clearTimeout(undoTimeout))
+  bar.addEventListener('mouseleave', () => {
+    if (deletedNotes.length) startUndoTimer()
+  })
+}
+
+// One set of listeners on the list handles every row.
+function attachNoteListEvents() {
+  if (!noteList) return
+  const rowId = (event) => event.target.closest('.note-item')?.dataset.noteId
+
+  noteList.addEventListener('click', (event) => {
+    const noteId = rowId(event)
+    if (!noteId) return
+    if (event.target.closest('.note-item__delete')) {
+      deleteNote(noteId)
+    } else {
+      selectNote(noteId)
+    }
+  })
+
+  noteList.addEventListener('contextmenu', (event) => {
+    const noteId = rowId(event)
+    if (!noteId) return
+    event.preventDefault()
+    openMenu([{ label: 'Delete Note', onClick: () => deleteNote(noteId) }], event.clientX, event.clientY)
+  })
 }
 
 // Load the requested note into the editor and mark it active in the sidebar.
@@ -430,16 +902,12 @@ function selectNote(noteId, { focus = true } = {}) {
   const targetNote = notes.find(note => note.id === noteId)
   if (!targetNote) return
 
-  clearTimeout(saveTimeout)
-
+  commitEditor()
   activeNoteId = noteId
-  editor.innerHTML = targetNote.content || ''
-  normalizeEditorStructure(editor)
-  updateHeaderTitle(targetNote)
+  showActiveNote()
 
   renderNotesList()
   updateToolbarStates()
-  updateNewNoteButtonState()
 
   if (focus) {
     focusEditorAtEnd()
@@ -450,14 +918,9 @@ function selectNote(noteId, { focus = true } = {}) {
 
 // Insert a fresh note at the top of the list and switch the editor to it.
 function createNote({ focus = true, persist = true } = {}) {
-  const now = new Date().toISOString()
-  const note = {
-    id: generateNoteId(),
-    content: '',
-    createdAt: now,
-    updatedAt: now,
-    title: FALLBACK_NOTE_TITLE
-  }
+  commitEditor()
+  clearSearch()
+  const note = buildBlankNote()
 
   notes.unshift(note)
   sortNotesByUpdated()
@@ -465,10 +928,8 @@ function createNote({ focus = true, persist = true } = {}) {
   activeNoteId = note.id
 
   if (editor) {
-    editor.innerHTML = ''
+    showActiveNote()
     updateToolbarStates()
-    updateHeaderTitle(note)
-    updateNewNoteButtonState()
 
     if (focus) {
       focusEditorAtEnd()
@@ -489,11 +950,15 @@ function deleteNote(noteId) {
   const index = notes.findIndex(note => note.id === noteId)
   if (index === -1) return
 
-  notes.splice(index, 1)
+  commitEditor()
+  const [removed] = notes.splice(index, 1)
+  if (removed.hasText) {
+    deletedNotes.push(removed)
+    showUndoBar()
+  }
 
   if (!notes.length) {
-    createNote({ focus: true, persist: true })
-    renderNotesList()
+    createNote({ focus: true, persist: true }).madeByDelete = true
     return
   }
 
@@ -502,11 +967,8 @@ function deleteNote(noteId) {
   if (noteId === activeNoteId) {
     activeNoteId = notes[0].id
     if (editor) {
-      editor.innerHTML = notes[0].content || ''
-      normalizeEditorStructure(editor)
+      showActiveNote()
       updateToolbarStates()
-      updateHeaderTitle(notes[0])
-      updateNewNoteButtonState()
       focusEditorAtEnd()
     }
   }
@@ -515,25 +977,43 @@ function deleteNote(noteId) {
   persistStateImmediate()
 }
 
-// Apply editor changes to the active note, bump its timestamp, and re-render.
-function updateActiveNoteContent(content) {
-  const note = getActiveNote()
-  if (!note) return
+// Enter after a Heading 1 starts a body line, unless Chrome only added a break to the heading.
+function startBodyAfterHeading(heading) {
+  const newBlock = findNearestBlock(window.getSelection()?.anchorNode, editor)
+  if (!newBlock || newBlock === heading) return
+  applyStyleToBlock(newBlock, FONT_STYLE_LOOKUP.body)
+  updateCurrentStyle()
+}
 
-  note.content = content
+// Runs on every edit, so it only does work the user can see right away.
+function handleEditorInput() {
+  const note = getActiveNote()
+  if (!note || !editor) return
+
+  editorDirty = true
+  const firstLine = findFirstLine(editor).line
+  const title = formatTitle(firstLine)
+  const titleChanged = title !== note.title
+  note.title = title
+  note.hasText = firstLine.length > 0
+  const dayChanged = daysAgo(note.updatedAt) !== 0
   note.updatedAt = new Date().toISOString()
-  note.title = deriveTitleFromContent(content)
 
   updateHeaderTitle(note)
   updateNewNoteButtonState()
-  sortNotesByUpdated()
-  renderNotesList()
+
+  if (notes[0] !== note) {
+    notes.splice(notes.indexOf(note), 1)
+    notes.unshift(note)
+    renderNotesList()
+  } else if (titleChanged || dayChanged) {
+    renderNotesList()
+  }
   scheduleStateSave()
 }
 
 // Adjust the current text style using menu shortcuts (increase/decrease/reset).
 function updateFontSize(direction) {
-  const dropdown = document.getElementById('font-size-select')
   const fallbackIndex = FONT_STYLES.findIndex(style => style.key === 'body')
   const currentIndex = FONT_STYLES.findIndex(style => style.key === currentFontStyle)
   let nextIndex = currentIndex >= 0 ? currentIndex : fallbackIndex
@@ -549,9 +1029,7 @@ function updateFontSize(direction) {
   const targetStyle = FONT_STYLES[nextIndex] || FONT_STYLES[fallbackIndex]
   currentFontStyle = targetStyle.key
 
-  if (dropdown) {
-    dropdown.value = targetStyle.key
-  }
+  showPickedStyle(targetStyle.key)
 
   applyFontStyle(targetStyle)
 }
@@ -606,8 +1084,11 @@ function findNearestBlock(node, root) {
   return null
 }
 
-function collectBlocksFromRange(range, root) {
-  const blocks = []
+function collectBlocksFromRange(range, editorRoot) {
+  // Start at the closest block around the range instead of the whole note.
+  const ancestor = range.commonAncestorContainer
+  const root = (editorRoot.contains(ancestor) && findNearestBlock(ancestor, editorRoot)) || editorRoot
+  const blocks = root === editorRoot ? [] : [root]
   const hasIntersects = typeof range.intersectsNode === 'function'
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
@@ -630,9 +1111,8 @@ function collectBlocksFromRange(range, root) {
 
   // Keep only innermost blocks: if an outer block also contains another
   // collected block, restyling the outer would clobber the inner.
-  return blocks.filter((block) =>
-    !blocks.some((other) => other !== block && block.contains(other))
-  )
+  // Blocks are in document order, so a block that contains another contains the next one.
+  return blocks.filter((block, index) => !blocks[index + 1] || !block.contains(blocks[index + 1]))
 }
 
 function applyStyleToBlock(block, style) {
@@ -657,6 +1137,10 @@ function applyStyleToBlock(block, style) {
   })
 }
 
+function setStyleIfChanged(element, property, value) {
+  if (element.style[property] !== value) element.style[property] = value
+}
+
 // Clean up old inline spans so they don't stretch line height when switching styles.
 function normalizeEditorStructure(root = document.getElementById('notes')) {
   if (!root) return
@@ -666,10 +1150,13 @@ function normalizeEditorStructure(root = document.getElementById('notes')) {
   root.querySelectorAll('div[data-font-style], p[data-font-style], li[data-font-style]').forEach((block) => {
     const style = FONT_STYLE_LOOKUP[block.dataset.fontStyle]
     if (!style) return
-    block.style.fontSize = `${style.size}px`
-    block.style.lineHeight = style.lineHeight
-    block.style.fontWeight = style.weight
+    setStyleIfChanged(block, 'fontSize', `${style.size}px`)
+    setStyleIfChanged(block, 'lineHeight', String(style.lineHeight))
+    setStyleIfChanged(block, 'fontWeight', String(style.weight))
   })
+
+  // Imported HTML can carry title attributes, which open native tooltips.
+  root.querySelectorAll('[title]').forEach((element) => element.removeAttribute('title'))
 
   root.querySelectorAll('span[data-font-style]').forEach((span) => {
     const styleKey = span.dataset.fontStyle
@@ -688,8 +1175,8 @@ function normalizeEditorStructure(root = document.getElementById('notes')) {
 
   root.querySelectorAll('div, p, li').forEach((block) => {
     block.childNodes.forEach((child) => {
-      if (child.nodeType === Node.TEXT_NODE) {
-        child.textContent = child.textContent.replace(/\u200b+/g, '')
+      if (child.nodeType === Node.TEXT_NODE && child.data.includes('\u200b')) {
+        child.data = child.data.replace(/\u200b+/g, '')
       }
     })
   })
@@ -952,6 +1439,56 @@ function handleEditorPaste(event) {
   updateToolbarStates()
 }
 
+function isToolbarShown() {
+  return !!toolbarWrapper && toolbarWrapper.classList.contains('toolbar-active')
+}
+
+// Merge the several selection events of one keystroke into one update per frame.
+function scheduleToolbarUpdate() {
+  if (toolbarUpdateFrame) return
+  toolbarUpdateFrame = requestAnimationFrame(() => {
+    toolbarUpdateFrame = null
+    if (!isSelectionInsideEditor()) return
+    if (isToolbarShown() || toolbarPinned) {
+      updateToolbarStates()
+    } else {
+      updateCurrentStyle()
+    }
+    updateToolbarVisibility()
+  })
+}
+
+// Track the text style at the caret, which the font size shortcuts need even with no toolbar.
+function updateCurrentStyle() {
+  const activeStyleKey = detectSelectionStyle()
+  if (!activeStyleKey) return
+  currentFontStyle = activeStyleKey
+  showPickedStyle(activeStyleKey)
+}
+
+// Show a text style name on the toolbar's style button.
+function showPickedStyle(styleKey) {
+  const label = FONT_STYLE_LOOKUP[styleKey]?.label
+  if (!stylePicker || !label || stylePicker.dataset.value === styleKey) return
+  stylePicker.dataset.value = styleKey
+  stylePicker.textContent = label
+  stylePicker.setAttribute('aria-label', `Font Size: ${label}`)
+}
+
+function openStyleMenu() {
+  const rect = stylePicker.getBoundingClientRect()
+  const items = FONT_STYLES.toReversed().map(({ key, label }) => ({
+    label,
+    checked: key === stylePicker.dataset.value,
+    onClick: () => {
+      setFontSize(key)
+      toolbarPinned = false
+      updateToolbarVisibility()
+    }
+  }))
+  openMenu(items, rect.left - 6, rect.bottom + 4)
+}
+
 // Reflect the current selection's formatting by toggling toolbar button active states.
 function updateToolbarStates() {
   // Check current formatting at cursor position
@@ -960,10 +1497,8 @@ function updateToolbarStates() {
   const underlineBtn = document.getElementById('underline-btn')
   const bulletBtn = document.getElementById('bullet-btn')
   const numberBtn = document.getElementById('number-btn')
-  const fontDropdown = document.getElementById('font-size-select')
 
-  // Reflect current font style in the dropdown based on the selection.
-  const activeStyleKey = detectSelectionStyle()
+  updateCurrentStyle()
   const hasHeadingSelection = selectionContainsHeading()
 
   // Use browser's queryCommandState to check formatting.
@@ -977,15 +1512,6 @@ function updateToolbarStates() {
   underlineBtn.classList.toggle('active', document.queryCommandState('underline'))
   bulletBtn.classList.toggle('active', document.queryCommandState('insertUnorderedList'))
   numberBtn.classList.toggle('active', document.queryCommandState('insertOrderedList'))
-
-  if (fontDropdown) {
-    if (activeStyleKey) {
-      fontDropdown.value = activeStyleKey
-      currentFontStyle = activeStyleKey
-    } else if (!fontDropdown.value) {
-      fontDropdown.value = currentFontStyle
-    }
-  }
 }
 
 function selectionContainsHeading() {
@@ -1103,6 +1629,7 @@ function updateToolbarVisibility() {
     toolbarShowTimeout = null
     const stillShouldShow = toolbarPinned && isSelectionInsideEditor() && (isSelectionRange() || toolbarForceShow)
     if (!stillShouldShow) return
+    updateToolbarStates()
     toolbarWrapper.classList.add('toolbar-active')
     requestAnimationFrame(positionToolbar)
   }, 150)
@@ -1118,23 +1645,16 @@ function ensureDefaultHeadingStyle() {
   const headingStyle = FONT_STYLE_LOOKUP.heading1
   if (!headingStyle) return
   currentFontStyle = headingStyle.key
-
-  const dropdown = document.getElementById('font-size-select')
-  if (dropdown) {
-    dropdown.value = headingStyle.key
-  }
+  showPickedStyle(headingStyle.key)
 
   applyFontStyle(headingStyle)
 }
 // Map dropdown selections to predefined font sizes.
 function setFontSize(styleKey) {
-  const dropdown = document.getElementById('font-size-select')
   const style = FONT_STYLES.find(entry => entry.key === styleKey) || FONT_STYLES[0]
 
   currentFontStyle = style.key
-  if (dropdown && dropdown.value !== style.key) {
-    dropdown.value = style.key
-  }
+  showPickedStyle(style.key)
 
   applyFontStyle(style)
   updateToolbarStates()
@@ -1179,9 +1699,10 @@ function updateOpacity(value) {
     mainColumn.style.backgroundColor = `rgba(255, 255, 255, ${value})`
   }
 
-  // Sidebar follows the slider too: solid white at 100%, see-through below.
+  // The sidebar has fewer layers than the note, so one fill makes up the difference.
   if (sidebar) {
-    sidebar.style.backgroundColor = `rgba(255, 255, 255, ${value})`
+    const sidebarOpacity = 1 - (1 - value) ** 2 * (1 - notesOpacity * 0.95)
+    sidebar.style.backgroundColor = `rgba(255, 255, 255, ${sidebarOpacity})`
   }
 
   // Notes wrapper with minimum 40% opacity
@@ -1201,7 +1722,9 @@ function updateOpacity(value) {
   // Update the display
   const percentage = Math.round(value * 100)
   document.getElementById('opacity-value').textContent = percentage + '%'
-  document.getElementById('opacity-slider').value = percentage
+  const slider = document.getElementById('opacity-slider')
+  slider.value = percentage
+  slider.style.setProperty('--slider-value', `${percentage}%`)
 }
 
 // Expand or collapse the sidebar while optionally persisting the preference.
@@ -1223,7 +1746,7 @@ function applySidebarState(collapsed, { persist = false, suppressAnimation = fal
   if (toggle) {
     toggle.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true')
     toggle.setAttribute('aria-label', isCollapsed ? 'Show sidebar' : 'Hide sidebar')
-    toggle.title = isCollapsed ? 'Show sidebar' : 'Hide sidebar'
+    toggle.dataset.tooltip = isCollapsed ? 'Show sidebar' : 'Hide sidebar'
     toggle.classList.toggle('active', !isCollapsed)
   }
 
@@ -1248,7 +1771,9 @@ function updateFullscreenClass(isFullscreen) {
 // Kick off app wiring after the HTML document is fully parsed.
 window.addEventListener('DOMContentLoaded', async () => {
   editor = document.getElementById('notes')
+  titleDisplay = document.getElementById('note-title-display')
   noteList = document.getElementById('note-list')
+  searchInput = document.getElementById('note-search')
   newNoteButton = document.getElementById('toolbar-new-note-button')
   saveStatus = document.getElementById('save-status')
   privacyCheckbox = document.getElementById('privacy-checkbox')
@@ -1256,7 +1781,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   const opacitySlider = document.getElementById('opacity-slider')
   toolbarWrapper = document.getElementById('toolbar-wrapper')
   const sidebarToggle = document.getElementById('toolbar-sidebar-toggle')
-  const fontSizeDropdown = document.getElementById('font-size-select')
+  stylePicker = document.getElementById('font-size-select')
   const isMac = navigator.platform.toUpperCase().includes('MAC')
 
   sidebarToggleShortcutHint = isMac ? '⌥⌘S' : 'Ctrl+Alt+S'
@@ -1270,63 +1795,20 @@ window.addEventListener('DOMContentLoaded', async () => {
     })
   }
 
-  if (window.api?.getFullscreenState) {
-    try {
-      const isFullscreen = await window.api.getFullscreenState()
-      updateFullscreenClass(isFullscreen)
-    } catch (error) {
-      console.error('getFullscreenState error', error)
-    }
-  }
-
-  if (opacitySlider) {
-    // Match the native slider track to the app's accent color.
-    opacitySlider.style.background = 'linear-gradient(to right, var(--blue-primary) 0%, var(--blue-primary) 100%, var(--bg-tertiary) 100%, var(--bg-tertiary) 100%)'
-  }
-
-  if (fontSizeDropdown) {
-    fontSizeDropdown.value = currentFontStyle
-  }
-
   // Restore persisted state (notes array, active note, sidebar, etc.).
   const loadedState = await window.api.loadNotes()
+  updateFullscreenClass(loadedState?.fullscreen)
   const preparedState = prepareNotes(loadedState?.notes)
   notes = preparedState.notes
   let stateChanged = preparedState.mutated
-  let insertedGuideNote = false
-  const hasExistingContent = notes.some(note => {
-    const text = (note.content || '').replace(/<[^>]*>/g, '').trim()
-    return text.length > 0
-  })
+  const now = new Date().toISOString()
+  const hasExistingContent = notes.some(note => note.hasText)
 
-  if (!notes.length) {
-    const now = new Date().toISOString()
-    const guideNote = buildGuideNote(now)
-    const starterNote = {
-      id: generateNoteId(),
-      content: '',
-      createdAt: now,
-      updatedAt: now,
-      title: FALLBACK_NOTE_TITLE
-    }
-    notes.push(guideNote, starterNote)
-    activeNoteId = guideNote.id
-    insertedGuideNote = true
+  // The guide is added on first launch only, so a deleted or edited guide stays that way.
+  if (loadedState?.firstRun) {
+    notes.push(buildGuideNote(now), buildBlankNote(now))
+    activeNoteId = GUIDE_NOTE_ID
     stateChanged = true
-  }
-
-  if (!notes.some(note => note.id === GUIDE_NOTE_ID)) {
-    const now = new Date().toISOString()
-    notes.unshift(buildGuideNote(now))
-    insertedGuideNote = true
-    stateChanged = true
-  } else {
-    const guideIndex = notes.findIndex(note => note.id === GUIDE_NOTE_ID)
-    if (guideIndex !== -1 && notes[guideIndex].content !== DEFAULT_GUIDE_CONTENT) {
-      const updated = { ...notes[guideIndex], content: DEFAULT_GUIDE_CONTENT }
-      notes.splice(guideIndex, 1, updated)
-      stateChanged = true
-    }
   }
 
   const privacyValue = typeof loadedState?.privacy === 'boolean' ? loadedState.privacy : true
@@ -1338,56 +1820,31 @@ window.addEventListener('DOMContentLoaded', async () => {
   const initialSidebarCollapsed = typeof loadedState?.sidebarCollapsed === 'boolean' ? loadedState.sidebarCollapsed : true
   applySidebarState(initialSidebarCollapsed, { suppressAnimation: true })
 
-  let launchBlankNoteId = null
-
-  if (hasExistingContent && !insertedGuideNote) {
-    const now = new Date().toISOString()
-    const blankNote = {
-      id: generateNoteId(),
-      content: '',
-      createdAt: now,
-      updatedAt: now,
-      title: FALLBACK_NOTE_TITLE
-    }
+  // Every later launch starts on a blank note, with the saved notes in the sidebar.
+  if (hasExistingContent || !notes.length) {
+    const blankNote = buildBlankNote(now)
     notes.unshift(blankNote)
-    launchBlankNoteId = blankNote.id
-    stateChanged = true
+    activeNoteId = blankNote.id
   }
 
   sortNotesByUpdated()
-
-  if (launchBlankNoteId) {
-    activeNoteId = launchBlankNoteId
-  } else if (loadedState?.activeNoteId && notes.some(note => note.id === loadedState.activeNoteId)) {
-    activeNoteId = loadedState.activeNoteId
-  } else if (insertedGuideNote && !hasExistingContent) {
-    const guide = notes.find(note => note.id === GUIDE_NOTE_ID)
-    activeNoteId = guide ? guide.id : (notes[0]?.id ?? null)
-  } else if (!activeNoteId) {
-    activeNoteId = notes[0]?.id ?? null
-    stateChanged = true
-  } else {
-    activeNoteId = activeNoteId || (notes[0]?.id ?? null)
+  showActiveNote()
+  attachNoteListEvents()
+  attachSearchEvents()
+  attachUndoEvents()
+  attachUpdateEvents()
+  if (loadedState?.updateReadyVersion) {
+    showUpdateNotice({ status: 'ready', version: loadedState.updateReadyVersion })
   }
-
-  if (editor) {
-    const activeNote = getActiveNote()
-    editor.innerHTML = activeNote ? activeNote.content : ''
-    normalizeEditorStructure(editor)
-    updateHeaderTitle(activeNote)
-    updateNewNoteButtonState()
-  }
-
+  attachMenuEvents()
+  attachTooltipEvents()
+  attachDayChangeEvents()
   renderNotesList()
   updateToolbarStates()
 
   if (newNoteButton) {
     // Clicking the button inserts a new blank note at the top of the list.
     newNoteButton.addEventListener('click', () => {
-      if (editor) {
-        updateActiveNoteContent(editor.innerHTML)
-        persistStateImmediate()
-      }
       createNote({ focus: true, persist: true })
     })
   }
@@ -1402,6 +1859,12 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('keydown', (event) => {
     const primaryModifier = isMac ? event.metaKey : event.ctrlKey
 
+    if (primaryModifier && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault()
+      openSearch()
+      return
+    }
+
     if (!primaryModifier || !event.altKey) return
     if (event.key.toLowerCase() !== 's') return
 
@@ -1411,17 +1874,19 @@ window.addEventListener('DOMContentLoaded', async () => {
   })
 
   if (editor) {
-    editor.addEventListener('input', (e) => {
-      updateActiveNoteContent(editor.innerHTML)
+    let headingBeforeEnter = null
+    editor.addEventListener('input', (event) => {
+      if (event.inputType === 'insertParagraph' && headingBeforeEnter) {
+        startBodyAfterHeading(headingBeforeEnter)
+      }
+      headingBeforeEnter = null
+      handleEditorInput()
     })
 
     editor.addEventListener('paste', handleEditorPaste)
 
     // Refresh toolbar state whenever the selection changes via typing or clicking.
-    editor.addEventListener('keyup', () => {
-      updateToolbarStates()
-      updateToolbarVisibility()
-    })
+    editor.addEventListener('keyup', scheduleToolbarUpdate)
     editor.addEventListener('mouseup', () => {
       toolbarPinned = isSelectionRange()
       toolbarForceShow = false
@@ -1443,33 +1908,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     editor.addEventListener('blur', () => {
       requestAnimationFrame(updateToolbarVisibility)
     })
-    editor.addEventListener('scroll', () => {
-      updateToolbarVisibility()
-    })
+    editor.addEventListener('scroll', updateToolbarVisibility, { passive: true })
 
     editor.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
-        const selection = window.getSelection()
-        const originalBlock = selection && selection.rangeCount > 0
-          ? findNearestBlock(selection.anchorNode, editor)
-          : null
-        if (originalBlock && originalBlock.dataset.fontStyle === 'heading1') {
-          requestAnimationFrame(() => {
-            // Only demote when the cursor truly moved into a new block.
-            // Chrome's default Enter sometimes inserts a <br> in the same
-            // block — restyling it would shrink the heading text itself.
-            const sel = window.getSelection()
-            if (!sel || sel.rangeCount === 0) return
-            const newBlock = findNearestBlock(sel.anchorNode, editor)
-            if (!newBlock || newBlock === originalBlock) return
-            applyStyleToBlock(newBlock, FONT_STYLE_LOOKUP.body)
-            currentFontStyle = 'body'
-            const dropdown = document.getElementById('font-size-select')
-            if (dropdown) dropdown.value = 'body'
-            editor.dispatchEvent(new Event('input'))
-            updateToolbarStates()
-          })
-        }
+        const block = findNearestBlock(window.getSelection()?.anchorNode, editor)
+        headingBeforeEnter = block?.dataset.fontStyle === 'heading1' ? block : null
       }
 
       const cmdKey = isMac ? e.metaKey : e.ctrlKey
@@ -1526,16 +1970,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     })
   }
 
-  document.addEventListener('selectionchange', () => {
-    if (isSelectionInsideEditor()) {
-      updateToolbarStates()
-      updateToolbarVisibility()
-    }
-  })
+  document.addEventListener('selectionchange', scheduleToolbarUpdate)
 
   document.addEventListener('mousedown', (event) => {
     if (!toolbarWrapper || !editor) return
     const target = event.target
+    if (target.closest('#context-menu')) return
     const toolbarActive = toolbarWrapper.classList.contains('toolbar-active')
     if (toolbarActive && !toolbarWrapper.contains(target)) {
       toolbarPinned = false
@@ -1553,20 +1993,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   if (opacitySlider) {
     opacitySlider.addEventListener('input', (e) => {
-      const value = e.target.value / 100
-      const percentage = e.target.value
-
-      e.target.style.background = `linear-gradient(to right, var(--blue-primary) 0%, var(--blue-primary) ${percentage}%, var(--bg-tertiary) ${percentage}%, var(--bg-tertiary) 100%)`
-
-      updateOpacity(value)
-    })
-  }
-
-  if (fontSizeDropdown) {
-    fontSizeDropdown.addEventListener('change', (e) => {
-      setFontSize(e.target.value)
-      toolbarPinned = false
-      updateToolbarVisibility()
+      updateOpacity(e.target.value / 100)
     })
   }
 
@@ -1586,6 +2013,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.api.onExportNotes(async () => {
     const activeNote = getActiveNote()
     if (!activeNote) return
+    commitEditor()
 
     const timestamp = new Date().toISOString().split('T')[0]
     await window.api.saveFile({
@@ -1629,16 +2057,14 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   })
 
-  // Sidebar context menu → Delete Note round-trips through the main process.
-  if (window.api.onDeleteNoteRequest) {
-    window.api.onDeleteNoteRequest((event, noteId) => {
-      deleteNote(noteId)
-    })
-  }
-
   if (stateChanged) {
     persistStateImmediate()
   }
+
+  // Save text typed in the last half second before a close or quit.
+  window.addEventListener('beforeunload', () => {
+    if (savePending) window.api.saveNotesSync(buildStatePayload())
+  })
 
   if (editor) {
     focusEditorAtEnd()

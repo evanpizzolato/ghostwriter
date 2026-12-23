@@ -1,6 +1,6 @@
 {
   "name": "ghostwriter",
-  "version": "0.43.0",
+  "version": "0.44.0",
   "description": "Privacy-focused notes that stay hidden from screenshots and screen shares",
   "main": "main.js",
   "scripts": {
@@ -11,8 +11,8 @@
     "pack": "electron-builder --dir"
   },
   "devDependencies": {
-    "electron": "37.4.0",
-    "electron-builder": "^26.5.0",
+    "electron": "43.10.1",
+    "electron-builder": "^26.18.0",
     "electronmon": "2.0.4"
   },
   "build": {
@@ -23,11 +23,13 @@
     },
     "files": [
       "main.js",
+      "notes-store.js",
       "preload.js",
       "renderer.js",
       "index.html",
       "style.css",
-      "build/**/*",
+      "build/trayTemplate.png",
+      "build/trayTemplate@2x.png",
       "package.json",
       "!**/*.md",
       "!**/.DS_Store",
@@ -38,6 +40,9 @@
       "!node_modules/**/{CHANGELOG.md,README.md,readme.md,.npmignore,.travis.yml}",
       "!node_modules/**/test/**",
       "!node_modules/**/tests/**"
+    ],
+    "electronLanguages": [
+      "en"
     ],
     "mac": {
       "category": "public.app-category.productivity",
@@ -96,6 +101,6 @@
   "author": "Evan Pizzolato",
   "license": "GPL-3.0",
   "dependencies": {
-    "electron-updater": "^6.8.3"
+    "electron-updater": "^6.8.11"
   }
 }

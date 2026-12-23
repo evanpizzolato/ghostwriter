@@ -5,7 +5,7 @@ Privacy-focused notes that stay hidden from screenshots and screen shares.
 <!-- Static badges only: shields.io's GitHub-API badges fail intermittently
      ("Unable to select next GitHub token from pool"). Bump the release badge
      version as part of the publish flow. -->
-[![Latest release](https://img.shields.io/badge/release-v0.43.0-orange)](https://github.com/evanpizzolato/ghostwriter/releases/latest)
+[![Latest release](https://img.shields.io/badge/release-v0.44.0-orange)](https://github.com/evanpizzolato/ghostwriter/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%2012%2B-blue)](https://github.com/evanpizzolato/ghostwriter/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
@@ -59,9 +59,10 @@ More at the [website](https://evanpizzolato.github.io/ghostwriter/).
 
 ## Data and Persistence
 
-- Notes, active note, privacy state, and sidebar state are saved to disk automatically.
+- Notes, active note, and sidebar state are saved to disk automatically.
+- Privacy mode is on each time the app starts.
 - Notes without any non-whitespace content are not persisted.
-- State lives in the Electron `userData` directory as `notes.json`.
+- State lives in the Electron `userData` directory as `notes.json`. A copy from the last good launch is kept as `notes.backup.json`.
 
 ## Development
 
